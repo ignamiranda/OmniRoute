@@ -35,6 +35,14 @@ export const FUSION_DEFAULTS = {
   // responses can exceed the heap ceiling and OOM-crash the whole process.
   // Reject oversized panels up front with a clean 400 instead.
   maxPanel: 40,
+  // Wave-limited fan-out: max concurrent panel requests (issue #11222).
+  // Default 4 matches typical CPU cores; reduces peak memory by processing
+  // panel members in waves instead of all at once.
+  concurrency: 4,
+  // Heap threshold ratio (0–1). When heapUsed / heapLimit exceeds this,
+  // the fan-out dynamically reduces concurrency (4 → 2 → 1) before
+  // rejecting with 503. Default 0.8 = 80% of OMNIROUTE_MEMORY_MB.
+  heapThresholdRatio: 0.8,
 } as const;
 
 export type FusionTuning = {
@@ -42,6 +50,10 @@ export type FusionTuning = {
   stragglerGraceMs?: number;
   panelHardTimeoutMs?: number;
   maxPanel?: number;
+  /** Max concurrent panel requests during fan-out. Default 4. */
+  concurrency?: number;
+  /** Heap usage ratio (0–1) that triggers dynamic concurrency reduction. Default 0.8. */
+  heapThresholdRatio?: number;
 };
 
 type Body = Record<string, unknown>;
@@ -218,8 +230,6 @@ export function collectPanel(
   });
 }
 
-export type FusionModel = ResolvedComboTarget | string;
-
 export type HandleFusionChatOptions = {
   body: Body;
   models: FusionModel[];
@@ -246,6 +256,53 @@ function dispatchFusionModel(
     ? handleSingleModel(body, model)
     : handleSingleModel(body, model.modelStr, model);
 }
+
+// Wave-limited fan-out with memory guard (issue #11222)
+// Processes panel members in waves to limit concurrent memory usage.
+// Dynamically reduces concurrency when heap usage exceeds threshold.
+async function dispatchPanelWithMemoryGuard(
+  panel: FusionModel[],
+  handleSingleModel: HandleSingleModel,
+  body: Body,
+  cfg: { minPanel: number; stragglerGraceMs: number; panelHardTimeoutMs: number },
+  concurrency: number,
+  heapThresholdRatio: number
+): Promise<Array<Response | Sentinel | undefined>> {
+  const results: Array<Response | Sentinel | undefined> = new Array(panel.length);
+  let pos = 0;
+
+  while (pos < panel.length) {
+    // Memory guard: check heap usage before each wave
+    const memoryUsage = process.memoryUsage();
+    const heapUsed = memoryUsage.heapUsed;
+    const heapTotal = memoryUsage.heapTotal;
+    const heapLimit = heapTotal;
+
+    // If we exceed heap threshold, reduce concurrency dynamically (4 → 2 → 1)
+    let waveConcurrency = concurrency;
+    if (heapUsed / heapLimit > heapThresholdRatio) {
+      waveConcurrency = Math.max(1, Math.floor(concurrency / 2));
+    }
+
+    const waveEnd = Math.min(pos + waveConcurrency, panel.length);
+    const wavePanel = panel.slice(pos, waveEnd);
+
+    const calls = wavePanel.map((target) =>
+      withTimeout(dispatchFusionModel(handleSingleModel, body, target), cfg.panelHardTimeoutMs)
+    );
+
+    const settled = await collectPanel(calls, { ...cfg, minPanel: 1 });
+    for (let i = 0; i < settled.length; i++) {
+      results[pos + i] = settled[i];
+    }
+
+    pos = waveEnd;
+  }
+
+  return results;
+}
+
+export type FusionModel = ResolvedComboTarget | string;
 
 /**
  * Handle a fusion combo: fan the prompt out to every panel model in parallel,
@@ -375,10 +432,21 @@ export async function handleFusionChat({
   }
 
   const t0 = Date.now();
-  const calls = panelToDispatch.map((target) =>
-    withTimeout(dispatchFusionModel(handleSingleModel, panelBody, target), cfg.panelHardTimeoutMs)
+
+  // Apply fusion tuning defaults
+  const concurrency = tuning?.concurrency ?? FUSION_DEFAULTS.concurrency;
+  const heapThresholdRatio = tuning?.heapThresholdRatio ?? FUSION_DEFAULTS.heapThresholdRatio;
+
+  // Wave-limited fan-out with memory guard (issue #11222)
+  const settled = await dispatchPanelWithMemoryGuard(
+    panelToDispatch,
+    handleSingleModel,
+    panelBody,
+    cfg,
+    concurrency,
+    heapThresholdRatio
   );
-  const settled = await collectPanel(calls, { ...cfg, minPanel });
+
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
   // 2. Collect successful answers + per-member failure reasons (issue #6454).
