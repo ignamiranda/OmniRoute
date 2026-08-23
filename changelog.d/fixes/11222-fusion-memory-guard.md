@@ -1,0 +1,1 @@
+- **fusion:** wave-limited fan-out with dynamic concurrency reduction prevents OOM when large fusion panels return large responses simultaneously ([#11222](https://github.com/diegosouzapw/OmniRoute/issues/11222))
